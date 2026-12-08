@@ -1,5 +1,6 @@
 """
-Staff Duty Attendance System v5.9.4
+Staff Duty Attendance System v5.9.5
+- Admin password now required to add staff via unknown barcode (Fix 1).
 - Night shift detection FIXED:
     Priority 1: schedule is night shift (work_end < work_start)
     Priority 2: fallback checkin >= 20:00
@@ -31,7 +32,7 @@ except ImportError:
     HAS_OPENPYXL = False
 
 # ---------- Configuration ----------
-WORK_START = "09:00:00"
+WORK_START = "09:01:00"
 WORK_END   = "18:00:00"
 CURRENT_YEAR = datetime.date.today().year
 STANDARD_HOURS = 8.8
@@ -40,29 +41,29 @@ GRACE_HOURS = GRACE_MINUTES / 60.0
 
 # ---------- Shift Code Mapping ----------
 SHIFT_ENTRIES = [
-    ("B", "07:45", "16:33"),
-    ("OA", "07:45", "16:33"),
-    ("MD", "08:00", "16:48"),
-    ("D8", "08:00", "16:48"),
-    ("R8", "08:00", "16:48"),
-    ("SAT_LA", "08:00", "16:48"),
-    ("A", "08:15", "17:03"),
-    ("C", "08:15", "17:03"),
-    ("SAT_Tech", "08:15", "17:03"),
-    ("D_AP", "08:15", "17:03"),
-    ("W", "08:30", "17:18"),
-    ("S", "08:45", "17:33"),
-    ("D", "09:00", "17:48"),
-    ("SD", "09:00", "17:48"),
-    ("AA1", "09:00", "18:00"),
-    ("AA2", "09:00", "17:00"),
-    ("P_AP", "09:15", "18:03"),
-    ("OB*", "09:15", "18:03"),
-    ("OB", "09:45", "18:33"),
-    ("R10", "10:00", "18:48"),
-    ("N_AP", "10:15", "19:03"),
-    ("P_Core", "13:00", "21:48"),
-    ("N_Core", "21:30", "08:30"),
+    ("B", "07:46", "16:33"),
+    ("OA", "07:46", "16:33"),
+    ("MD", "08:01", "16:48"),
+    ("D8", "08:01", "16:48"),
+    ("R8", "08:01", "16:48"),
+    ("SAT_LA", "08:01", "16:48"),
+    ("A", "08:16", "17:03"),
+    ("C", "08:16", "17:03"),
+    ("SAT_Tech", "08:16", "17:03"),
+    ("D_AP", "08:16", "17:03"),
+    ("W", "08:31", "17:18"),
+    ("S", "08:46", "17:33"),
+    ("D", "09:01", "17:48"),
+    ("SD", "09:01", "17:48"),
+    ("AA1", "09:01", "18:00"),
+    ("AA2", "09:01", "17:00"),
+    ("P_AP", "09:16", "18:03"),
+    ("OB*", "09:16", "18:03"),
+    ("OB", "09:46", "18:33"),
+    ("R10", "10:01", "18:48"),
+    ("N_AP", "10:16", "19:03"),
+    ("P_Core", "13:01", "21:48"),
+    ("N_Core", "21:31", "08:30"),
 ]
 
 SHIFT_MAP = {}
@@ -576,7 +577,7 @@ def get_active_night_shift(staff_id):
 class AttendanceApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Staff Attendance System v5.9.4")
+        self.root.title("Staff Attendance System v5.9.5")
         self.root.geometry("750x600")
         self.confirm_dialog = None
         self.current_staff_id = None
@@ -1276,6 +1277,11 @@ class AttendanceApp:
 
     # ---------- Add New Staff ----------
     def add_new_staff(self, staff_id):
+        # FIX 1: Require admin password before adding a new staff record
+        if not verify_password(self.root):
+            messagebox.showerror("Access Denied", "Incorrect password.")
+            self.log_message(f"Add staff denied for {staff_id} - incorrect password")
+            return
         name = simpledialog.askstring("Add Staff", "Enter staff name:", parent=self.root)
         if name:
             batch = simpledialog.askstring("Add Staff", "Enter batch (optional):", parent=self.root)
