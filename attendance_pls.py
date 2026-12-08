@@ -1,5 +1,6 @@
 """
-Staff Duty Attendance System v5.9.4
+Staff Duty Attendance System v5.9.5
+- Admin password now required to add staff via unknown barcode (Fix 1).
 - Night shift detection FIXED:
     Priority 1: schedule is night shift (work_end < work_start)
     Priority 2: fallback checkin >= 20:00
@@ -31,7 +32,7 @@ except ImportError:
     HAS_OPENPYXL = False
 
 # ---------- Configuration ----------
-WORK_START = "09:00:00"
+WORK_START = "09:01:00"
 WORK_END   = "18:00:00"
 CURRENT_YEAR = datetime.date.today().year
 STANDARD_HOURS = 8.8
@@ -578,7 +579,7 @@ def get_active_night_shift(staff_id):
 class AttendanceApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Staff Attendance System v5.9.4")
+        self.root.title("Staff Attendance System v5.9.5")
         self.root.geometry("750x600")
         self.confirm_dialog = None
         self.current_staff_id = None
@@ -1278,6 +1279,11 @@ class AttendanceApp:
 
     # ---------- Add New Staff ----------
     def add_new_staff(self, staff_id):
+        # FIX 1: Require admin password before adding a new staff record
+        if not verify_password(self.root):
+            messagebox.showerror("Access Denied", "Incorrect password.")
+            self.log_message(f"Add staff denied for {staff_id} - incorrect password")
+            return
         name = simpledialog.askstring("Add Staff", "Enter staff name:", parent=self.root)
         if name:
             batch = simpledialog.askstring("Add Staff", "Enter batch (optional):", parent=self.root)
