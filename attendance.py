@@ -222,15 +222,7 @@ def backup_and_reschedule():
 def migrate_work_schedule_to_shift_map():
     """
     Repair stale work_schedule rows that no longer match any entry in SHIFT_MAP.
-
-    Runs on every startup; idempotent. Ensures colleagues who only receive a
-    new .exe (and cannot edit the DB) get corrected schedules automatically.
-
-    Strategy:
-      - Build valid (start, end) pairs from SHIFT_MAP (normalized to HH:MM:SS).
-      - For each work_schedule row not in the valid set:
-          * Try to snap to nearest SHIFT_MAP entry within 5 minutes (either side).
-          * Otherwise leave untouched and log a warning (never corrupt custom rows).
+    Runs on every startup; idempotent.
     """
     try:
         valid_pairs = {}
@@ -256,7 +248,7 @@ def migrate_work_schedule_to_shift_map():
             we_norm = pad_time(we)
 
             if (ws_norm, we_norm) in valid_pairs:
-                continue  # already valid
+                continue
 
             ws_t = safe_parse_time(ws_norm)
             we_t = safe_parse_time(we_norm)
@@ -391,7 +383,6 @@ def init_db():
         conn.commit()
         conn.close()
 
-        # --- Data migration: repair stale work_schedule rows ---
         migrate_work_schedule_to_shift_map()
 
         return True
@@ -505,15 +496,9 @@ def set_checkin(staff_id, time_str, shift_code='', date_str=None):
         return False
 
 def _snap_schedule_to_shift_map(work_start, work_end, staff_id, date_str):
-    """
-    Given a raw (work_start, work_end) pair from work_schedule, return a
-    SHIFT_MAP-aligned pair if within 5 minutes on each side, else return the
-    original pair. Logs whenever a snap occurs.
-    """
     ws_norm = pad_time(work_start)
     we_norm = pad_time(work_end)
 
-    # Exact match first
     for code, times in SHIFT_MAP.items():
         if times and pad_time(times[0]) == ws_norm and pad_time(times[1]) == we_norm:
             return ws_norm, we_norm
@@ -526,7 +511,7 @@ def _snap_schedule_to_shift_map(work_start, work_end, staff_id, date_str):
     ws_min = ws_t.hour * 60 + ws_t.minute
     we_min = we_t.hour * 60 + we_t.minute
 
-    best = None  # (delta, start, end, code)
+    best = None
     for code, times in SHIFT_MAP.items():
         if not times:
             continue
@@ -575,7 +560,6 @@ def set_checkout(staff_id, time_str, leave_reason='', date_str=None):
         schedule = get_work_schedule_for_date(staff_id, date_str)
         if schedule:
             work_start, work_end = schedule
-            # Guard against stale schedules by snapping to nearest SHIFT_MAP entry
             work_start, work_end = _snap_schedule_to_shift_map(
                 work_start, work_end, staff_id, date_str
             )
@@ -592,7 +576,7 @@ def set_checkout(staff_id, time_str, leave_reason='', date_str=None):
             co_dt = datetime.datetime.strptime(time_str, "%H:%M:%S")
             we_dt = datetime.datetime.strptime(work_end, "%H:%M:%S")
 
-            if we_dt < ws_dt:  # night shift
+            if we_dt < ws_dt:
                 if co_dt < ci_dt:
                     co_abs = co_dt + datetime.timedelta(days=1)
                 else:
@@ -700,19 +684,8 @@ def calculate_work_hours(checkin_str, checkout_str):
 
 # ---------- Night Shift Detection (FIXED) ----------
 def get_active_night_shift(staff_id):
-    """
-    Find any unfinished night shift record for this staff.
-
-    Night shift detection (priority order):
-    1. If the schedule for that date is a night shift (work_end < work_start)
-       and checkin exists but checkout is empty -> night shift.
-    2. Fallback: if no night schedule, treat checkin >= 20:00 as night shift.
-
-    This prevents early-morning checkins (e.g. 07:56) from being
-    misclassified as night shift.
-    """
     today = datetime.date.today()
-    for offset in [1, 0]:  # yesterday first, then today
+    for offset in [1, 0]:
         date = today - datetime.timedelta(days=offset)
         date_str = date.isoformat()
         try:
@@ -726,9 +699,8 @@ def get_active_night_shift(staff_id):
                 continue
             checkin, checkout = row
             if not checkin or checkout:
-                continue  # no checkin or already checked out
+                continue
 
-            # --- Priority 1: Check schedule ---
             schedule = get_work_schedule_for_date(staff_id, date_str)
             if schedule:
                 work_start, work_end = schedule
@@ -738,7 +710,6 @@ def get_active_night_shift(staff_id):
                     write_log_to_file(f"[NIGHT] Active night shift (schedule) found: staff={staff_id}, date={date_str}, checkin={checkin}")
                     return date_str, checkin
 
-            # --- Priority 2: Fallback by checkin time >= 20:00 ---
             ci_time = safe_parse_time(checkin)
             if ci_time and ci_time >= datetime.time(20, 0):
                 write_log_to_file(f"[NIGHT] Active night shift (time) found: staff={staff_id}, date={date_str}, checkin={checkin}")
@@ -846,3 +817,976 @@ class AttendanceApp:
             full_msg = f"{timestamp} - {msg}\n"
             self.log_text.insert(tk.END, full_msg)
             self.log_text.see(tk.END)
+            self.log_text.config(state=tk.DISABLED)
+        except:
+            pass
+        write_log_to_file(msg)
+
+    def update_status(self, staff_id=None):
+        if staff_id:
+            self.current_staff_id = staff_id
+            staff = get_staff(staff_id)
+            if staff:
+                self.current_name = staff[1]
+                self.current_batch = staff[2]
+                self.name_var.set(self.current_name)
+                self.batch_var.set(self.current_batch)
+                att = get_today_attendance(staff_id)
+                if not att or not att[0]:
+                    night_date, _ = get_active_night_shift(staff_id)
+                    if night_date:
+                        att = get_attendance_for_date(staff_id, night_date)
+                if att and att[0]:
+                    checkin_time = att[0]
+                    checkout_time = att[1]
+                    status = att[2]
+                    leave_reason = att[3]
+                    shift_code = att[4]
+                    if checkout_time:
+                        reason_display = f" | Leave: {leave_reason}" if leave_reason else ""
+                        shift_display = f" | Shift: {shift_code}" if shift_code else ""
+                        self.status_var.set(f"Clocked out at {checkout_time} | Status: {status}{reason_display}{shift_display}")
+                    else:
+                        shift_display = f" | Shift: {shift_code}" if shift_code else ""
+                        self.status_var.set(f"Clocked in at {checkin_time} | Status: {status}{shift_display}")
+                else:
+                    self.status_var.set("Not clocked in today")
+            else:
+                self.current_name = None
+                self.current_batch = None
+                self.name_var.set("Unknown")
+                self.batch_var.set("")
+                self.status_var.set("Staff ID not found")
+        else:
+            self.current_staff_id = None
+            self.current_name = None
+            self.current_batch = None
+            self.name_var.set("")
+            self.batch_var.set("")
+            self.status_var.set("Ready")
+
+    def on_closing(self):
+        try:
+            if self.confirm_dialog is not None:
+                try:
+                    self.confirm_dialog.destroy()
+                except:
+                    pass
+                self.confirm_dialog = None
+            self.log_message("Application closing...")
+        except Exception as e:
+            write_log_to_file(f"on_closing error: {e}")
+        finally:
+            try:
+                self.root.destroy()
+            except:
+                pass
+
+    def exit_app(self):
+        self.on_closing()
+
+    # ---------- View Daily Log ----------
+    def view_daily_log(self):
+        today = datetime.date.today().isoformat()
+        entries = []
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            c = conn.cursor()
+            c.execute("SELECT log_time, message FROM activity_log WHERE log_date=? ORDER BY id", (today,))
+            entries = c.fetchall()
+            conn.close()
+        except Exception as e:
+            print(f"Failed to read activity_log: {e}")
+
+        if not entries:
+            log_path = get_today_log_path()
+            if not os.path.exists(log_path):
+                messagebox.showinfo("No Log", "No log entries for today yet.")
+                return
+            try:
+                with open(log_path, 'r', encoding='utf-8') as f:
+                    content = f.read()
+            except Exception as e:
+                content = f"Error reading log: {str(e)}"
+        else:
+            content = ''.join(f"{t} - {m}\n" for t, m in entries)
+
+        win = tk.Toplevel(self.root)
+        win.title(f"Daily Log - {today}")
+        win.geometry("750x500")
+
+        frame = ttk.Frame(win)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        text_widget = tk.Text(frame, wrap=tk.NONE, font=("Courier", 10))
+        scrollbar_y = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=text_widget.yview)
+        scrollbar_x = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=text_widget.xview)
+        text_widget.config(yscrollcommand=scrollbar_y.set, xscrollcommand=scrollbar_x.set)
+        text_widget.grid(row=0, column=0, sticky="nsew")
+        scrollbar_y.grid(row=0, column=1, sticky="ns")
+        scrollbar_x.grid(row=1, column=0, sticky="ew")
+        frame.grid_rowconfigure(0, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+
+        text_widget.insert(tk.END, content)
+        text_widget.config(state=tk.DISABLED)
+
+        def open_primary_folder():
+            folder = os.path.dirname(get_today_log_path())
+            if os.name == 'nt':
+                os.startfile(folder)
+            else:
+                messagebox.showinfo("Info", f"Log folder: {folder}")
+
+        def open_secondary_folder():
+            folder = get_secondary_log_dir()
+            if os.name == 'nt':
+                os.startfile(folder)
+            else:
+                messagebox.showinfo("Info", f"Log folder: {folder}")
+
+        btn_frame = ttk.Frame(win)
+        btn_frame.pack(pady=5)
+        ttk.Button(btn_frame, text="Open Primary Folder", command=open_primary_folder).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Open Secondary Folder", command=open_secondary_folder).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Close", command=win.destroy).pack(side=tk.LEFT, padx=5)
+
+    # ---------- Password Management ----------
+    def change_password(self):
+        if not verify_password(self.root):
+            messagebox.showerror("Error", "Incorrect password.")
+            return
+        new_pw = simpledialog.askstring("Change Password", "Enter new password:", show='*', parent=self.root)
+        if new_pw:
+            confirm = simpledialog.askstring("Change Password", "Confirm new password:", show='*', parent=self.root)
+            if new_pw == confirm:
+                if set_admin_password(new_pw):
+                    messagebox.showinfo("Success", "Password updated successfully.")
+                else:
+                    messagebox.showerror("Error", "Failed to update password.")
+            else:
+                messagebox.showerror("Error", "Passwords do not match.")
+
+    # ---------- Barcode Scan ----------
+    def on_barcode_scan(self, event=None):
+        if self.confirm_dialog is not None:
+            try:
+                if self.confirm_dialog.winfo_exists():
+                    self.log_message("Scan ignored - confirmation pending")
+                    self.barcode_entry.delete(0, tk.END)
+                    return
+            except:
+                pass
+            self.confirm_dialog = None
+
+        barcode = self.barcode_entry.get().strip()
+        if not barcode:
+            return
+        self.barcode_entry.delete(0, tk.END)
+
+        staff = get_staff(barcode)
+        if not staff:
+            if messagebox.askyesno("Staff Not Found", f"Staff ID '{barcode}' not found.\nDo you want to add this staff now?"):
+                self.add_new_staff(barcode)
+                self.update_status(barcode)
+            else:
+                self.log_message(f"Unknown barcode: {barcode}")
+            return
+
+        staff_id, name, batch = staff
+        self.log_message(f"Scanned: {name} ({staff_id})")
+        self.update_status(staff_id)
+        now = datetime.datetime.now().strftime("%H:%M:%S")
+
+        night_date, night_checkin = get_active_night_shift(staff_id)
+        if night_date:
+            self.log_message(f"Night shift detected: date={night_date}, checkin={night_checkin}")
+            action = "Clock-out (night shift)"
+            action_key = "night_checkout"
+            self.show_confirmation(staff_id, name, batch, action, action_key, now, night_date=night_date)
+            return
+
+        att = get_today_attendance(staff_id)
+        if att and att[0]:
+            checkin_time = att[0]
+            checkout_time = att[1]
+            if checkout_time:
+                action = "Clock-in (override)"
+                action_key = "override"
+            else:
+                action = "Clock-out"
+                action_key = "checkout"
+        else:
+            action = "Clock-in"
+            action_key = "checkin"
+
+        self.show_confirmation(staff_id, name, batch, action, action_key, now)
+
+    # ---------- Confirmation Dialog ----------
+    def show_confirmation(self, staff_id, name, batch, action, action_key, current_time, night_date=None):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Confirm Attendance")
+        dialog.geometry("760x620")
+        dialog.resizable(True, True)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.focus_force()
+
+        self.barcode_entry.config(state=tk.DISABLED)
+        self.scan_btn.config(state=tk.DISABLED)
+        self.confirm_dialog = dialog
+
+        countdown = 10 if action_key in ("checkout", "night_checkout") else None
+        timer_id = None
+
+        label_font = ("Arial", 13)
+        bold_font = ("Arial", 13, "bold")
+
+        ttk.Label(dialog, text="Staff:", font=label_font).grid(row=0, column=0, padx=15, pady=8, sticky=tk.W)
+        ttk.Label(dialog, text=f"{name} ({staff_id})", font=bold_font).grid(row=0, column=1, padx=15, pady=8, sticky=tk.W)
+
+        ttk.Label(dialog, text="Batch:", font=label_font).grid(row=1, column=0, padx=15, pady=8, sticky=tk.W)
+        ttk.Label(dialog, text=batch or "-", font=label_font).grid(row=1, column=1, padx=15, pady=8, sticky=tk.W)
+
+        ttk.Label(dialog, text="Current time:", font=label_font).grid(row=2, column=0, padx=15, pady=8, sticky=tk.W)
+        ttk.Label(dialog, text=current_time, font=bold_font).grid(row=2, column=1, padx=15, pady=8, sticky=tk.W)
+
+        ttk.Label(dialog, text="Action:", font=label_font).grid(row=3, column=0, padx=15, pady=8, sticky=tk.W)
+        ttk.Label(dialog, text=action, font=bold_font, foreground="blue").grid(row=3, column=1, padx=15, pady=8, sticky=tk.W)
+
+        if night_date:
+            ttk.Label(dialog, text="Night Date:", font=label_font).grid(row=4, column=0, padx=15, pady=8, sticky=tk.W)
+            ttk.Label(dialog, text=night_date, font=bold_font, foreground="purple").grid(row=4, column=1, padx=15, pady=8, sticky=tk.W)
+            row_offset = 1
+        else:
+            row_offset = 0
+
+        target_date = night_date if night_date else datetime.date.today().isoformat()
+
+        shift_combo = None
+        if action_key in ("checkin", "override"):
+            existing_schedule = get_work_schedule_for_date(staff_id, target_date)
+            shift_list = []
+            for code, times in SHIFT_MAP.items():
+                if times is not None:
+                    start, end = times
+                    shift_list.append(f"{code}: {start} - {end}")
+
+            current_code = None
+            if existing_schedule:
+                start, end = existing_schedule
+                for code, times in SHIFT_MAP.items():
+                    if times and times[0] == start and times[1] == end:
+                        current_code = code
+                        break
+
+            ttk.Label(dialog, text="Select Shift:", font=label_font).grid(row=5 + row_offset, column=0, padx=15, pady=8, sticky=tk.W)
+            if shift_list:
+                combo = ttk.Combobox(dialog, values=shift_list, width=50, font=("Arial", 12, "bold"))
+                combo.grid(row=5 + row_offset, column=1, padx=15, pady=8, ipady=4)
+                if current_code:
+                    default_text = f"{current_code}: {existing_schedule[0]} - {existing_schedule[1]}"
+                    if default_text in shift_list:
+                        combo.set(default_text)
+                    else:
+                        combo.current(0)
+                        self.log_message(
+                            f"Stale schedule {existing_schedule} for {staff_id} on {target_date} "
+                            f"not in SHIFT_MAP; defaulting to first shift."
+                        )
+                else:
+                    combo.current(0)
+                    if existing_schedule:
+                        self.log_message(
+                            f"Stale schedule {existing_schedule} for {staff_id} on {target_date} "
+                            f"not in SHIFT_MAP; defaulting to first shift."
+                        )
+                shift_combo = combo
+            else:
+                ttk.Label(dialog, text="No shifts defined.", font=label_font, foreground="red").grid(row=5 + row_offset, column=1, padx=15, pady=8)
+        else:
+            existing_schedule = get_work_schedule_for_date(staff_id, target_date)
+            if existing_schedule:
+                start, end = existing_schedule
+                code = None
+                for c, times in SHIFT_MAP.items():
+                    if times and times[0] == start and times[1] == end:
+                        code = c
+                        break
+                if code:
+                    display_text = f"{code}: {start} - {end}"
+                else:
+                    display_text = f"Unknown schedule ({start} - {end})"
+                    self.log_message(
+                        f"Stale schedule {existing_schedule} for {staff_id} on {target_date} "
+                        f"not in SHIFT_MAP (checkout view)."
+                    )
+                ttk.Label(dialog, text="Current Schedule:", font=label_font).grid(row=5 + row_offset, column=0, padx=15, pady=8, sticky=tk.W)
+                ttk.Label(dialog, text=display_text, font=bold_font, foreground="green").grid(row=5 + row_offset, column=1, padx=15, pady=8, sticky=tk.W)
+            else:
+                ttk.Label(dialog, text="No schedule set.", font=label_font, foreground="orange").grid(row=5 + row_offset, column=0, columnspan=2, padx=15, pady=8, sticky=tk.W)
+
+        leave_vars = []
+        leave_frame = None
+        if action_key in ("checkout", "night_checkout"):
+            leave_frame = ttk.LabelFrame(dialog, text="Early Leave Reasons", padding=10)
+            leave_frame.grid(row=6 + row_offset, column=0, columnspan=2, padx=15, pady=8, sticky="ew")
+            reasons = ["CO", "Annual Leave", "Sick Leave", "Other"]
+            for i, reason in enumerate(reasons):
+                var = tk.BooleanVar()
+                cb = ttk.Checkbutton(leave_frame, text=reason, variable=var)
+                cb.grid(row=i, column=0, padx=5, pady=2, sticky=tk.W)
+                leave_vars.append((reason, var))
+
+        countdown_label = None
+        if countdown is not None:
+            countdown_label = ttk.Label(dialog, text=f"Auto-confirm in {countdown} seconds", font=("Arial", 12))
+            countdown_label.grid(row=7 + row_offset, column=0, columnspan=2, pady=15)
+
+        btn_frame = ttk.Frame(dialog)
+        btn_frame.grid(row=8 + row_offset, column=0, columnspan=2, pady=20)
+
+        def reset_after_dialog():
+            self.barcode_entry.config(state=tk.NORMAL)
+            self.scan_btn.config(state=tk.NORMAL)
+            self.barcode_entry.focus_set()
+            self.confirm_dialog = None
+            if timer_id:
+                dialog.after_cancel(timer_id)
+
+        def get_leave_reason():
+            if leave_vars:
+                selected = [reason for reason, var in leave_vars if var.get()]
+                return ', '.join(selected) if selected else ''
+            return ''
+
+        def perform_action(selected_shift=None, leave_reason=''):
+            target = night_date if night_date else datetime.date.today().isoformat()
+            if selected_shift and selected_shift in SHIFT_MAP and SHIFT_MAP[selected_shift] is not None:
+                start, end = SHIFT_MAP[selected_shift]
+                if upsert_work_schedule(staff_id, target, target, start, end):
+                    self.log_message(f"Updated shift to {selected_shift} ({start}-{end}) for {target}")
+
+            success = False
+            try:
+                if action_key == "checkin":
+                    success = set_checkin(staff_id, current_time, selected_shift or '', target)
+                    self.log_message(f"Clocked in at {current_time} on {target} | Shift: {selected_shift or 'None'}")
+                elif action_key in ("checkout", "night_checkout"):
+                    success = set_checkout(staff_id, current_time, leave_reason, target)
+                    self.log_message(f"{'Night shift ' if action_key == 'night_checkout' else ''}Clocked out at {current_time} on {target} | Leave: {leave_reason or 'None'}")
+                elif action_key == "override":
+                    success = override_checkin(staff_id, current_time, selected_shift or '')
+                    self.log_message(f"Overrode clock-in at {current_time} | Shift: {selected_shift or 'None'}")
+            except Exception as e:
+                self.log_message(f"Error during action: {str(e)}")
+
+            if success:
+                self.update_status(staff_id)
+
+        def do_confirm():
+            nonlocal timer_id
+            if timer_id:
+                dialog.after_cancel(timer_id)
+                timer_id = None
+            selected_shift = None
+            if shift_combo:
+                selected_text = shift_combo.get()
+                if selected_text:
+                    selected_shift = selected_text.split(':')[0].strip()
+            leave_reason = get_leave_reason() if leave_frame else ''
+            perform_action(selected_shift, leave_reason)
+            reset_after_dialog()
+            dialog.destroy()
+
+        def do_cancel():
+            nonlocal timer_id
+            if timer_id:
+                dialog.after_cancel(timer_id)
+                timer_id = None
+            self.log_message(f"Confirmation cancelled for {name}")
+            reset_after_dialog()
+            dialog.destroy()
+
+        confirm_btn = ttk.Button(btn_frame, text="Confirm", command=do_confirm, width=14)
+        confirm_btn.pack(side=tk.LEFT, padx=15)
+        cancel_btn = ttk.Button(btn_frame, text="Cancel", command=do_cancel, width=14)
+        cancel_btn.pack(side=tk.LEFT, padx=15)
+
+        def update_countdown():
+            nonlocal countdown, timer_id
+            if countdown is None:
+                return
+            if countdown <= 0:
+                if timer_id:
+                    timer_id = None
+                selected_shift = None
+                if shift_combo:
+                    selected_text = shift_combo.get()
+                    if selected_text:
+                        selected_shift = selected_text.split(':')[0].strip()
+                leave_reason = get_leave_reason() if leave_frame else ''
+                perform_action(selected_shift, leave_reason)
+                reset_after_dialog()
+                dialog.destroy()
+                return
+            countdown_label.config(text=f"Auto-confirm in {countdown} seconds")
+            countdown -= 1
+            timer_id = dialog.after(1000, update_countdown)
+
+        if countdown is not None:
+            timer_id = dialog.after(1000, update_countdown)
+
+        dialog.protocol("WM_DELETE_WINDOW", do_cancel)
+
+    # ---------- Staff Management ----------
+    def manage_staff(self):
+        if not verify_password(self.root):
+            messagebox.showerror("Error", "Incorrect password.")
+            return
+        self._open_manage_staff()
+
+    def _open_manage_staff(self):
+        win = tk.Toplevel(self.root)
+        win.title("Manage Staff")
+        win.geometry("650x480")
+
+        tree = ttk.Treeview(win, columns=("ID", "Name", "Batch"), show="headings")
+        tree.heading("ID", text="Staff ID")
+        tree.heading("Name", text="Name")
+        tree.heading("Batch", text="Batch")
+        tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+
+        def refresh_staff_list():
+            for row in tree.get_children():
+                tree.delete(row)
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                c = conn.cursor()
+                c.execute("SELECT staff_id, name, batch FROM staff ORDER BY name")
+                for r in c.fetchall():
+                    tree.insert("", tk.END, values=r)
+                conn.close()
+            except Exception as e:
+                messagebox.showerror("Error", f"Failed to load staff: {str(e)}")
+
+        refresh_staff_list()
+
+        btn_frame = ttk.Frame(win)
+        btn_frame.pack(pady=5)
+
+        def add_staff():
+            staff_id = simpledialog.askstring("Add Staff", "Enter staff ID:", parent=win)
+            if staff_id:
+                if get_staff(staff_id):
+                    messagebox.showerror("Error", "Staff ID already exists.")
+                    return
+                name = simpledialog.askstring("Add Staff", "Enter name:", parent=win)
+                if name:
+                    batch = simpledialog.askstring("Add Staff", "Enter batch:", parent=win)
+                    try:
+                        conn = sqlite3.connect(DB_PATH)
+                        c = conn.cursor()
+                        c.execute("INSERT INTO staff (staff_id, name, batch) VALUES (?, ?, ?)",
+                                  (staff_id, name, batch))
+                        conn.commit()
+                        conn.close()
+                        refresh_staff_list()
+                        self.log_message(f"Added staff: {name} ({staff_id})")
+                    except Exception as e:
+                        messagebox.showerror("Error", f"Failed to add staff: {str(e)}")
+
+        def edit_staff():
+            selected = tree.selection()
+            if not selected:
+                messagebox.showinfo("Info", "Select a staff to edit.")
+                return
+            values = tree.item(selected[0])['values']
+            staff_id = values[0]
+            name = values[1]
+            batch = values[2]
+            new_name = simpledialog.askstring("Edit Staff", "New name:", initialvalue=name, parent=win)
+            if new_name:
+                new_batch = simpledialog.askstring("Edit Staff", "New batch:", initialvalue=batch, parent=win)
+                try:
+                    conn = sqlite3.connect(DB_PATH)
+                    c = conn.cursor()
+                    c.execute("UPDATE staff SET name=?, batch=? WHERE staff_id=?", (new_name, new_batch, staff_id))
+                    conn.commit()
+                    conn.close()
+                    refresh_staff_list()
+                except Exception as e:
+                    messagebox.showerror("Error", f"Failed to update staff: {str(e)}")
+
+        def delete_staff():
+            selected = tree.selection()
+            if not selected:
+                messagebox.showinfo("Info", "Select a staff to delete.")
+                return
+            values = tree.item(selected[0])['values']
+            staff_id = values[0]
+            if messagebox.askyesno("Delete", f"Delete staff '{values[1]}' and all attendance records?"):
+                try:
+                    conn = sqlite3.connect(DB_PATH)
+                    c = conn.cursor()
+                    c.execute("DELETE FROM attendance WHERE staff_id=?", (staff_id,))
+                    c.execute("DELETE FROM staff WHERE staff_id=?", (staff_id,))
+                    conn.commit()
+                    conn.close()
+                    refresh_staff_list()
+                except Exception as e:
+                    messagebox.showerror("Error", f"Failed to delete staff: {str(e)}")
+
+        def export_staff():
+            try:
+                file_path = filedialog.asksaveasfilename(
+                    defaultextension=".csv",
+                    filetypes=[("CSV files", "*.csv")],
+                    title="Export Staff List"
+                )
+                if not file_path:
+                    return
+                conn = sqlite3.connect(DB_PATH)
+                c = conn.cursor()
+                c.execute("SELECT staff_id, name, batch FROM staff ORDER BY name")
+                rows = c.fetchall()
+                conn.close()
+                if not rows:
+                    messagebox.showinfo("No Data", "No staff records to export.")
+                    return
+                with open(file_path, 'w', newline='', encoding='utf-8-sig') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(["Staff ID", "Name", "Batch"])
+                    writer.writerows(rows)
+                messagebox.showinfo("Export Complete", f"Staff list exported to:\n{file_path}")
+            except Exception as e:
+                messagebox.showerror("Error", f"Export failed: {str(e)}")
+
+        def import_staff():
+            file_path = filedialog.askopenfilename(
+                title="Select staff CSV file",
+                filetypes=[("CSV files", "*.csv")]
+            )
+            if not file_path:
+                return
+
+            try:
+                with open(file_path, 'r', encoding='utf-8-sig') as f:
+                    reader = csv.reader(f)
+                    header = next(reader, None)
+                    if header:
+                        if len(header) >= 3 and (header[0].lower().strip() in ['staff id', 'id']):
+                            pass
+                        else:
+                            f.seek(0)
+                            reader = csv.reader(f)
+                    else:
+                        messagebox.showerror("Error", "File is empty.")
+                        return
+
+                    count_imported = 0
+                    count_updated = 0
+                    errors = []
+
+                    for row_num, row in enumerate(reader, start=2):
+                        if len(row) < 3:
+                            errors.append(f"Row {row_num}: insufficient columns")
+                            continue
+                        staff_id = row[0].strip()
+                        name = row[1].strip()
+                        batch = row[2].strip() if len(row) > 2 else ''
+                        if not staff_id or not name:
+                            errors.append(f"Row {row_num}: missing staff ID or name")
+                            continue
+
+                        existing = get_staff(staff_id)
+                        if existing:
+                            try:
+                                conn = sqlite3.connect(DB_PATH)
+                                c = conn.cursor()
+                                c.execute("UPDATE staff SET name=?, batch=? WHERE staff_id=?", (name, batch, staff_id))
+                                conn.commit()
+                                conn.close()
+                                count_updated += 1
+                            except Exception as e:
+                                errors.append(f"Row {row_num}: Update failed - {str(e)}")
+                        else:
+                            try:
+                                conn = sqlite3.connect(DB_PATH)
+                                c = conn.cursor()
+                                c.execute("INSERT INTO staff (staff_id, name, batch) VALUES (?, ?, ?)",
+                                          (staff_id, name, batch))
+                                conn.commit()
+                                conn.close()
+                                count_imported += 1
+                            except Exception as e:
+                                errors.append(f"Row {row_num}: Insert failed - {str(e)}")
+
+                    msg = f"Import completed.\n\nNew staff added: {count_imported}\nStaff updated: {count_updated}\n"
+                    if errors:
+                        msg += f"\nErrors ({len(errors)}):\n" + "\n".join(errors[:10])
+                    messagebox.showinfo("Import Results", msg)
+                    self.log_message(f"Import staff: Added {count_imported}, Updated {count_updated}, Errors {len(errors)}")
+                    refresh_staff_list()
+            except Exception as e:
+                messagebox.showerror("Import Error", f"Failed to import staff:\n{str(e)}")
+
+        ttk.Button(btn_frame, text="Add", command=add_staff).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Edit", command=edit_staff).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Delete", command=delete_staff).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Export Staff", command=export_staff).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Import Staff", command=import_staff).pack(side=tk.LEFT, padx=5)
+        ttk.Button(btn_frame, text="Close", command=win.destroy).pack(side=tk.RIGHT, padx=5)
+
+    # ---------- Add New Staff ----------
+    def add_new_staff(self, staff_id):
+        if not verify_password(self.root):
+            messagebox.showerror("Access Denied", "Incorrect password.")
+            self.log_message(f"Add staff denied for {staff_id} - incorrect password")
+            return
+        name = simpledialog.askstring("Add Staff", "Enter staff name:", parent=self.root)
+        if name:
+            batch = simpledialog.askstring("Add Staff", "Enter batch (optional):", parent=self.root)
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                c = conn.cursor()
+                c.execute("INSERT INTO staff (staff_id, name, batch) VALUES (?, ?, ?)",
+                          (staff_id, name, batch))
+                conn.commit()
+                conn.close()
+                self.log_message(f"Added staff: {name} ({staff_id})")
+            except Exception as e:
+                messagebox.showerror("Error", f"Failed to add staff: {str(e)}")
+
+    # ---------- Monthly Exception Report ----------
+    def show_monthly_summary(self):
+        if not verify_password(self.root):
+            messagebox.showerror("Error", "Incorrect password.")
+            return
+        self._open_monthly_summary()
+
+    def _open_monthly_summary(self):
+        win = tk.Toplevel(self.root)
+        win.title("Monthly Exception Report")
+        win.geometry("400x200")
+
+        ttk.Label(win, text="Select Month:").pack(pady=10)
+        ttk.Label(win, text="Enter year and month (YYYY-MM):").pack()
+        entry = ttk.Entry(win)
+        entry.pack(pady=5)
+        entry.insert(0, datetime.date.today().strftime("%Y-%m"))
+
+        def generate():
+            date_str = entry.get()
+            try:
+                year, month = map(int, date_str.split('-'))
+            except:
+                messagebox.showerror("Error", "Invalid date format. Use YYYY-MM")
+                return
+
+            all_staff = []
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                c = conn.cursor()
+                c.execute("SELECT staff_id, name, batch FROM staff ORDER BY name")
+                all_staff = c.fetchall()
+                conn.close()
+            except Exception as e:
+                messagebox.showerror("Error", f"Failed to load staff: {str(e)}")
+                return
+
+            if not all_staff:
+                messagebox.showinfo("No Staff", "No staff records found.")
+                return
+
+            first_day = datetime.date(year, month, 1)
+            if month == 12:
+                next_month = datetime.date(year + 1, 1, 1)
+            else:
+                next_month = datetime.date(year, month + 1, 1)
+            all_dates = []
+            current = first_day
+            while current < next_month:
+                all_dates.append(current.isoformat())
+                current += datetime.timedelta(days=1)
+
+            exceptions = {}
+
+            for staff_id, name, batch in all_staff:
+                try:
+                    conn = sqlite3.connect(DB_PATH)
+                    c = conn.cursor()
+                    c.execute('''
+                        SELECT date, checkin, checkout, status, leave_reason, shift_code
+                        FROM attendance
+                        WHERE staff_id=? AND date >= ? AND date < ?
+                    ''', (staff_id, first_day.isoformat(), next_month.isoformat()))
+                    records = {row[0]: (row[1], row[2], row[3], row[4], row[5]) for row in c.fetchall()}
+                    conn.close()
+                except Exception as e:
+                    self.log_message(f"Error loading attendance for {name}: {e}")
+                    continue
+
+                for date_str in all_dates:
+                    schedule = get_work_schedule_for_date(staff_id, date_str)
+                    if date_str in records:
+                        checkin, checkout, status, leave_reason, shift_code = records[date_str]
+                        if status:
+                            status_lower = status.lower()
+                            if any(k in status_lower for k in ['late', 'early leave', 'forgot', 'no checkout', 'no checkin']):
+                                exceptions.setdefault(staff_id, {'name': name, 'batch': batch, 'days': []})
+                                exceptions[staff_id]['days'].append((date_str, status, f"Checkin: {checkin}, Checkout: {checkout}", leave_reason, shift_code))
+                    else:
+                        if schedule:
+                            exceptions.setdefault(staff_id, {'name': name, 'batch': batch, 'days': []})
+                            exceptions[staff_id]['days'].append((date_str, "Forgot Check", "No check-in/out recorded", "", ""))
+
+            if not exceptions:
+                messagebox.showinfo("All Good", "No exceptions found for this month.")
+                return
+
+            result_win = tk.Toplevel(win)
+            result_win.title(f"Exception Report - {year}-{month:02d}")
+            result_win.geometry("1000x500")
+
+            tree = ttk.Treeview(result_win, columns=("Staff", "Batch", "Date", "Issue", "Detail", "Leave Reason", "Shift Code"), show="headings")
+            tree.heading("Staff", text="Staff (ID)")
+            tree.heading("Batch", text="Batch")
+            tree.heading("Date", text="Date")
+            tree.heading("Issue", text="Issue Type")
+            tree.heading("Detail", text="Detail")
+            tree.heading("Leave Reason", text="Leave Reason")
+            tree.heading("Shift Code", text="Shift Code")
+            tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
+
+            for staff_id, data in exceptions.items():
+                for date_str, issue, detail, leave_reason, shift_code in data['days']:
+                    tree.insert("", tk.END, values=(
+                        f"{data['name']} ({staff_id})", data['batch'] or "-", date_str,
+                        issue, detail, leave_reason or "-", shift_code or "-"
+                    ))
+
+            def export_exceptions():
+                file_path = filedialog.asksaveasfilename(defaultextension=".csv",
+                                                         filetypes=[("CSV files", "*.csv")])
+                if not file_path:
+                    return
+                try:
+                    with open(file_path, 'w', newline='', encoding='utf-8-sig') as f:
+                        writer = csv.writer(f)
+                        writer.writerow(["Staff ID", "Name", "Batch", "Date", "Issue Type", "Detail", "Leave Reason", "Shift Code"])
+                        for staff_id, data in exceptions.items():
+                            for date_str, issue, detail, leave_reason, shift_code in data['days']:
+                                writer.writerow([staff_id, data['name'], data['batch'] or "", date_str, issue, detail, leave_reason, shift_code])
+                    messagebox.showinfo("Export", f"Report exported to {file_path}")
+                except Exception as e:
+                    messagebox.showerror("Error", f"Export failed: {str(e)}")
+
+            ttk.Button(result_win, text="Export CSV", command=export_exceptions).pack(pady=5)
+
+        ttk.Button(win, text="Generate", command=generate).pack(pady=20)
+        ttk.Button(win, text="Close", command=win.destroy).pack(pady=5)
+
+    # ---------- Full Monthly Report ----------
+    def export_full_monthly_report(self):
+        if not verify_password(self.root):
+            messagebox.showerror("Error", "Incorrect password.")
+            return
+        self._open_full_monthly_report()
+
+    def _open_full_monthly_report(self):
+        win = tk.Toplevel(self.root)
+        win.title("Full Monthly Report")
+        win.geometry("400x200")
+
+        ttk.Label(win, text="Select Month:").pack(pady=10)
+        ttk.Label(win, text="Enter year and month (YYYY-MM):").pack()
+        entry = ttk.Entry(win)
+        entry.pack(pady=5)
+        entry.insert(0, datetime.date.today().strftime("%Y-%m"))
+
+        def generate():
+            date_str = entry.get()
+            try:
+                year, month = map(int, date_str.split('-'))
+            except:
+                messagebox.showerror("Error", "Invalid date format. Use YYYY-MM")
+                return
+
+            all_staff = []
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                c = conn.cursor()
+                c.execute("SELECT staff_id, name, batch FROM staff ORDER BY name")
+                all_staff = c.fetchall()
+                conn.close()
+            except Exception as e:
+                messagebox.showerror("Error", f"Failed to load staff: {str(e)}")
+                return
+
+            if not all_staff:
+                messagebox.showinfo("No Staff", "No staff records found.")
+                return
+
+            first_day = datetime.date(year, month, 1)
+            if month == 12:
+                next_month = datetime.date(year + 1, 1, 1)
+            else:
+                next_month = datetime.date(year, month + 1, 1)
+            all_dates = []
+            current = first_day
+            while current < next_month:
+                all_dates.append(current.isoformat())
+                current += datetime.timedelta(days=1)
+
+            report_data = []
+
+            for staff_id, name, batch in all_staff:
+                try:
+                    conn = sqlite3.connect(DB_PATH)
+                    c = conn.cursor()
+                    c.execute('''
+                        SELECT date, checkin, checkout, status, leave_reason, shift_code
+                        FROM attendance
+                        WHERE staff_id=? AND date >= ? AND date < ?
+                    ''', (staff_id, first_day.isoformat(), next_month.isoformat()))
+                    records = {row[0]: (row[1], row[2], row[3], row[4], row[5]) for row in c.fetchall()}
+                    conn.close()
+                except Exception as e:
+                    self.log_message(f"Error loading attendance for {name}: {e}")
+                    continue
+
+                for date_str in all_dates:
+                    schedule = get_work_schedule_for_date(staff_id, date_str)
+                    if schedule:
+                        work_start, work_end = schedule
+                    else:
+                        work_start, work_end = WORK_START, WORK_END
+
+                    work_start = pad_time(work_start)
+                    work_end = pad_time(work_end)
+
+                    if date_str in records:
+                        checkin, checkout, status, leave_reason, shift_code = records[date_str]
+                        if checkin and checkout:
+                            work_hrs = calculate_work_hours(checkin, checkout)
+                            try:
+                                ci_dt = datetime.datetime.strptime(checkin, "%H:%M:%S")
+                                co_dt = datetime.datetime.strptime(checkout, "%H:%M:%S")
+                                ws_dt = datetime.datetime.strptime(work_start, "%H:%M:%S")
+                                we_dt = datetime.datetime.strptime(work_end, "%H:%M:%S")
+                                if we_dt < ws_dt:
+                                    if co_dt < ci_dt:
+                                        co_abs = co_dt + datetime.timedelta(days=1)
+                                    else:
+                                        co_abs = co_dt
+                                    we_abs = we_dt + datetime.timedelta(days=1)
+                                    checkin_dev = (ci_dt - ws_dt).total_seconds() / 60.0
+                                    checkout_dev = (co_abs - we_abs).total_seconds() / 60.0
+                                else:
+                                    checkin_dev = (ci_dt - ws_dt).total_seconds() / 60.0
+                                    checkout_dev = (co_dt - we_dt).total_seconds() / 60.0
+                                checkin_dev = round(checkin_dev)
+                                checkout_dev = round(checkout_dev)
+                            except:
+                                checkin_dev = None
+                                checkout_dev = None
+
+                            report_data.append({
+                                "Staff ID": staff_id, "Name": name, "Batch": batch or "",
+                                "Date": date_str, "Checkin": checkin, "Checkout": checkout,
+                                "Work Hours": f"{work_hrs:.2f}",
+                                "Status": status or "Normal",
+                                "Checkin Deviation (min)": checkin_dev if checkin_dev is not None else "-",
+                                "Checkout Deviation (min)": checkout_dev if checkout_dev is not None else "-",
+                                "Leave Reason": leave_reason or "", "Shift Code": shift_code or "",
+                            })
+                        elif checkin and not checkout:
+                            report_data.append({
+                                "Staff ID": staff_id, "Name": name, "Batch": batch or "",
+                                "Date": date_str, "Checkin": checkin, "Checkout": "",
+                                "Work Hours": "0.00",
+                                "Status": status or "No Checkout Record",
+                                "Checkin Deviation (min)": "-", "Checkout Deviation (min)": "-",
+                                "Leave Reason": "", "Shift Code": shift_code or "",
+                            })
+                        elif not checkin and checkout:
+                            report_data.append({
+                                "Staff ID": staff_id, "Name": name, "Batch": batch or "",
+                                "Date": date_str, "Checkin": "", "Checkout": checkout,
+                                "Work Hours": "0.00",
+                                "Status": status or "No Checkin Record",
+                                "Checkin Deviation (min)": "-", "Checkout Deviation (min)": "-",
+                                "Leave Reason": "", "Shift Code": shift_code or "",
+                            })
+                        else:
+                            report_data.append({
+                                "Staff ID": staff_id, "Name": name, "Batch": batch or "",
+                                "Date": date_str, "Checkin": "", "Checkout": "",
+                                "Work Hours": "0.00", "Status": status or "Forgot Check",
+                                "Checkin Deviation (min)": "-", "Checkout Deviation (min)": "-",
+                                "Leave Reason": "", "Shift Code": "",
+                            })
+                    else:
+                        if schedule:
+                            report_data.append({
+                                "Staff ID": staff_id, "Name": name, "Batch": batch or "",
+                                "Date": date_str, "Checkin": "", "Checkout": "",
+                                "Work Hours": "0.00", "Status": "Forgot Check",
+                                "Checkin Deviation (min)": "-", "Checkout Deviation (min)": "-",
+                                "Leave Reason": "", "Shift Code": "",
+                            })
+                        else:
+                            report_data.append({
+                                "Staff ID": staff_id, "Name": name, "Batch": batch or "",
+                                "Date": date_str, "Checkin": "", "Checkout": "",
+                                "Work Hours": "0.00", "Status": "Off Day",
+                                "Checkin Deviation (min)": "-", "Checkout Deviation (min)": "-",
+                                "Leave Reason": "", "Shift Code": "",
+                            })
+
+            if not report_data:
+                messagebox.showinfo("No Data", "No data to export.")
+                return
+
+            file_path = filedialog.asksaveasfilename(
+                defaultextension=".csv",
+                filetypes=[("CSV files", "*.csv")],
+                title="Save Full Monthly Report"
+            )
+            if not file_path:
+                return
+
+            try:
+                with open(file_path, 'w', newline='', encoding='utf-8-sig') as f:
+                    fieldnames = ["Staff ID", "Name", "Batch", "Date", "Checkin", "Checkout",
+                                  "Work Hours", "Status", "Checkin Deviation (min)", "Checkout Deviation (min)",
+                                  "Leave Reason", "Shift Code"]
+                    writer = csv.DictWriter(f, fieldnames=fieldnames)
+                    writer.writeheader()
+                    writer.writerows(report_data)
+                messagebox.showinfo("Export Complete", f"Full monthly report saved to:\n{file_path}")
+            except Exception as e:
+                messagebox.showerror("Error", f"Export failed: {str(e)}")
+
+        ttk.Button(win, text="Generate & Export CSV", command=generate).pack(pady=20)
+        ttk.Button(win, text="Close", command=win.destroy).pack(pady=5)
+
+
+# ---------- Main ----------
+def main():
+    try:
+        if not init_db():
+            return
+        root = tk.Tk()
+        app = AttendanceApp(root)
+        root.mainloop()
+    except Exception as e:
+        error_msg = f"Unhandled exception:\n{str(e)}\n\n{traceback.format_exc()}"
+        try:
+            messagebox.showerror("Fatal Error", error_msg)
+        except:
+            print(error_msg)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
