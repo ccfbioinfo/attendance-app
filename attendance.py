@@ -392,8 +392,6 @@ def init_db():
         conn.close()
 
         # --- Data migration: repair stale work_schedule rows ---
-        # Runs on every startup; idempotent. Ensures colleagues who only
-        # receive a new .exe (and cannot edit the DB) get fixed data.
         migrate_work_schedule_to_shift_map()
 
         return True
@@ -843,4 +841,8 @@ class AttendanceApp:
 
     def log_message(self, msg):
         try:
-            self.log_text.config
+            self.log_text.config(state=tk.NORMAL)
+            timestamp = datetime.datetime.now().strftime('%H:%M:%S')
+            full_msg = f"{timestamp} - {msg}\n"
+            self.log_text.insert(tk.END, full_msg)
+            self.log_text.see(tk.END)
